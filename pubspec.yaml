@@ -3,3 +3,5 @@ description: A relay that turns a Dartia project into one isolated runner job.
 publish_to: none
 environment:
   sdk: ^3.0.0
+dev_dependencies:
+  test: ^1.25.0

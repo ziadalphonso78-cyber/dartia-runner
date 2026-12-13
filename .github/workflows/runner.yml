@@ -21,7 +21,8 @@ jobs:
     timeout-minutes: 6
     env:
       RELAY_URL: ${{ secrets.RELAY_URL }}
-      RELAY_SECRET: ${{ secrets.RELAY_SECRET }}
+      # The job id is the nonce: it is unguessable, it is what this run was
+      # handed, and the relay takes one answer per job.
       JOB_ID: ${{ inputs.job_id }}
       # Limits the runner enforces itself, on top of the job's own timeout.
       RUN_SECONDS: '10'
@@ -37,7 +38,6 @@ jobs:
           set -euo pipefail
           mkdir -p project
           curl -fsS --retry 5 --retry-delay 3 \
-            -H "x-relay-secret: $RELAY_SECRET" \
             "$RELAY_URL/job/$JOB_ID" -o job.json
           python3 - <<'PY'
           import json, pathlib
@@ -119,6 +119,7 @@ jobs:
               'exitCode': int(exit_text) if exit_text.isdigit() else 1,
               'truncated': len(read('stdout.txt')) > limit,
               'runner': 'github-actions',
+              'nonce': os.environ['JOB_ID'],
           }
           if result['exitCode'] == 124:
               result['error'] = (result['error'] + '\nThe program was stopped after '
@@ -127,7 +128,6 @@ jobs:
           body = json.dumps(result).encode()
           request = urllib.request.Request(url, data=body, method='POST', headers={
               'Content-Type': 'application/json',
-              'x-relay-secret': os.environ['RELAY_SECRET'],
           })
           with urllib.request.urlopen(request, timeout=30) as response:
               print('relay answered', response.status)

@@ -19,10 +19,6 @@ services:
         value: runner.yml
       - key: WORKFLOW_REF
         value: main
-      # A word only the relay and the runner know, made by Render so nobody has
-      # to invent or copy it.
-      - key: SHARED_SECRET
-        generateValue: true
       # Saved answers stay off until the app can say the answer is a saved one.
       - key: CACHE_ENABLED
         value: "false"

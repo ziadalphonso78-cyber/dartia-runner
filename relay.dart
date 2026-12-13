@@ -10,7 +10,6 @@
 //   GITHUB_REPO      owner/name of the runner repo
 //   WORKFLOW_FILE    the workflow file name, e.g. runner.yml
 //   WORKFLOW_REF     the branch to run from, default main
-//   SHARED_SECRET    the word the workflow must present, and the app must not
 //   PORT             default 8080
 //   CACHE_TTL_SECONDS  how long a saved answer may be reused, default 600
 //   CACHE_ENABLED    "true" to answer a repeat of the same project from the
@@ -18,6 +17,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 import 'dart:typed_data';
 
 const int maxBodyBytes = 4 * 1024 * 1024;
@@ -31,7 +31,6 @@ final String githubToken = Platform.environment['GITHUB_TOKEN'] ?? '';
 final String githubRepo = Platform.environment['GITHUB_REPO'] ?? '';
 final String workflowFile = Platform.environment['WORKFLOW_FILE'] ?? 'runner.yml';
 final String workflowRef = Platform.environment['WORKFLOW_REF'] ?? 'main';
-final String sharedSecret = Platform.environment['SHARED_SECRET'] ?? '';
 final int port = int.tryParse(Platform.environment['PORT'] ?? '') ?? 8080;
 final int cacheTtlSeconds =
     int.tryParse(Platform.environment['CACHE_TTL_SECONDS'] ?? '') ?? 600;
@@ -101,7 +100,8 @@ Future<void> main(List<String> arguments) async {
 Future<void> _handle(HttpRequest request) async {
   try {
     final path = request.uri.path;
-    if (request.method == 'GET' && path == '/health') {
+    if ((request.method == 'GET' || request.method == 'HEAD') &&
+        path == '/health') {
       return _json(request.response, 200, {'ok': true});
     }
     if (request.method == 'POST' && path == '/run') {
@@ -158,7 +158,11 @@ Future<void> _startJob(HttpRequest request) async {
   }
 
   _trim();
-  final id = '${DateTime.now().microsecondsSinceEpoch}-${jobs.length}';
+  // The job's id is a secret nobody can guess: it is what the runner is given,
+  // what the project is handed out by, and the nonce the answer must carry.
+  // Without it a result cannot be posted, and there is no shared secret for
+  // anyone to read off a screen.
+  final id = _token();
   jobs[id] = Job(id: id, project: parsed, createdAt: DateTime.now());
   final dispatched = await _dispatch(id);
   if (dispatched != null) {
@@ -174,9 +178,6 @@ Future<void> _startJob(HttpRequest request) async {
 
 /// The runner asks for the project it was told to run.
 void _handOutJob(HttpRequest request, String id) {
-  if (!_authorised(request)) {
-    return _json(request.response, 403, {'error': 'no'});
-  }
   final job = jobs[id];
   if (job == null) return _json(request.response, 404, {'error': 'no such job'});
   return _json(request.response, 200, {
@@ -191,9 +192,6 @@ void _handOutJob(HttpRequest request, String id) {
 
 /// The runner reports what happened.
 Future<void> _takeResult(HttpRequest request, String id) async {
-  if (!_authorised(request)) {
-    return _json(request.response, 403, {'error': 'no'});
-  }
   final job = jobs[id];
   if (job == null) return _json(request.response, 404, {'error': 'no such job'});
   final body = await _readBody(request);
@@ -204,9 +202,12 @@ Future<void> _takeResult(HttpRequest request, String id) async {
   } on FormatException {
     return _json(request.response, 400, {'error': 'not JSON'});
   }
-  final result = decoded is Map
-      ? Map<String, Object?>.from(decoded)
-      : <String, Object?>{'error': 'the runner sent something odd'};
+  if (decoded is! Map) {
+    return _json(request.response, 400, {'error': 'not JSON'});
+  }
+  final refusal = resultRefusal(job, decoded['nonce']);
+  if (refusal != null) return _json(request.response, 403, {'error': refusal});
+  final result = Map<String, Object?>.from(decoded)..remove('nonce');
   job
     ..status = 'done'
     ..result = result
@@ -301,11 +302,24 @@ Object _projectFrom(Map body) {
       'adding up to at most ${maxProjectBytes ~/ (1024 * 1024)} MB.';
 }
 
-bool _authorised(HttpRequest request) {
-  if (sharedSecret.isEmpty) return false;
-  final given =
-      request.headers.value('x-relay-secret') ?? request.uri.queryParameters['secret'] ?? '';
-  return given == sharedSecret;
+/// Why an answer may not be taken for [job], or null when it may.
+///
+/// An answer is taken once, and only from the run that was given this job's
+/// id: the id is the nonce, so a stranger cannot post a result for a job they
+/// were never handed, and a second post cannot overwrite the first.
+String? resultRefusal(Job? job, Object? nonce) {
+  if (job == null) return 'no such job';
+  if (job.status == 'done') return 'this job already has its answer';
+  if (nonce is! String || nonce.isEmpty) return 'no nonce';
+  if (nonce != job.id) return 'the nonce does not match this job';
+  return null;
+}
+
+/// A token nobody can guess: 32 random bytes, written as hex.
+String _token() {
+  final random = Random.secure();
+  final bytes = List<int>.generate(32, (_) => random.nextInt(256));
+  return bytes.map((byte) => byte.toRadixString(16).padLeft(2, '0')).join();
 }
 
 Future<String?> _readBody(HttpRequest request) async {

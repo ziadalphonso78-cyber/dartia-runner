@@ -16,9 +16,17 @@ Two pieces, so that no project ever runs next to a secret:
 |---|---|---|---|
 | POST | `/run` | the app | starts a job, answers `{status, jobId, cached}` |
 | GET | `/result/<jobId>` | the app | `{status: running\|done, result, seconds}` |
-| GET | `/job/<jobId>` | the runner | the project, needs `x-relay-secret` |
-| POST | `/result/<jobId>` | the runner | the answer, needs `x-relay-secret` |
+| GET | `/job/<jobId>` | the runner | the project, for the run holding that id |
+| POST | `/result/<jobId>` | the runner | the answer, once, carrying the job's id as its nonce |
 | GET | `/health` | Render | `{ok: true}` |
+
+## How a result is trusted
+
+There is no shared secret to read off a screen. Every job gets a 32-byte random
+id, which is what the runner is dispatched with, what the project is handed out
+by, and the nonce the answer must carry. The relay takes one answer per job and
+refuses any other, so a stranger cannot post a result for a job they were never
+handed.
 
 A project is `{entry, pubspec, files: [{path, content}]}`. The relay refuses
 more than 40 files, 1 MB a file, 2 MB in all, a pubspec over 8 KB, and any path
@@ -48,8 +56,8 @@ that is absolute or climbs out of the project folder.
    write`. It lives in the relay's environment, never in the APK.
 3. A **Render free web service** running the relay, with the environment:
    `GITHUB_TOKEN`, `GITHUB_REPO`, `WORKFLOW_FILE=runner.yml`, `WORKFLOW_REF=main`,
-   `SHARED_SECRET`, and `CACHE_ENABLED=false` until he says otherwise.
-4. Two secrets on the runner repo: `RELAY_URL` and `RELAY_SECRET`.
+   and `CACHE_ENABLED=false` until he says otherwise.
+4. One secret on the runner repo: `RELAY_URL`.
 
 Nothing here costs money: Render's free instance and the runner's own minutes.
 The Render service spins down after 15 minutes idle and takes about a minute to
