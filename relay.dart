@@ -253,6 +253,17 @@ Future<String?> _dispatch(String id) async {
     );
     final response = await request.close();
     final text = await response.transform(utf8.decoder).join();
+    if (response.statusCode == 401) {
+      // The one failure that is not about the project: the relay's own token.
+      return 'GitHub rejected the token in GITHUB_TOKEN (401 Bad credentials). '
+          'It is wrong, expired, or was pasted with a space at the end: paste '
+          'it again in the relay environment.';
+    }
+    if (response.statusCode == 403) {
+      return 'The token in GITHUB_TOKEN cannot start a workflow on '
+          '$githubRepo (403). Give it Actions: read and write on that '
+          'repository.';
+    }
     if (response.statusCode >= 300) {
       return 'GitHub answered ${response.statusCode}: ${text.trim()}';
     }
