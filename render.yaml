@@ -1,0 +1,27 @@
+# One free web service that runs the relay. Nothing here executes the user's
+# code: the project is handed to a GitHub Actions machine and the answer comes
+# back here.
+services:
+  - type: web
+    name: dartia-relay
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    envVars:
+      - key: GITHUB_REPO
+        value: ziadalphonso78-cyber/dartia-runner
+      - key: WORKFLOW_FILE
+        value: runner.yml
+      - key: WORKFLOW_REF
+        value: main
+      # A word only the relay and the runner know, made by Render so nobody has
+      # to invent or copy it.
+      - key: SHARED_SECRET
+        generateValue: true
+      # Saved answers stay off until the app can say the answer is a saved one.
+      - key: CACHE_ENABLED
+        value: "false"
+      # Pasted by Ziad in the dashboard; never in a repository or a message.
+      - key: GITHUB_TOKEN
+        sync: false
