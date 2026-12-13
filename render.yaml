@@ -4,6 +4,10 @@
 services:
   - type: web
     name: dartia-relay
+    # The repository is public, so Render can clone it without a GitHub App or
+    # any access grant: a Blueprint can be created straight from this URL.
+    repo: https://github.com/ziadalphonso78-cyber/dartia-runner
+    branch: main
     runtime: docker
     plan: free
     dockerfilePath: ./Dockerfile
