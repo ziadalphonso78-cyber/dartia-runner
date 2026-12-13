@@ -1,0 +1,407 @@
+// Dartia relay: the small service that turns a project into one runner job.
+//
+// It never runs the user's code. It stores the project, asks GitHub Actions for
+// one run, hands the project to that run when it asks for it, and keeps the
+// answer until the app collects it. The runner is a fresh virtual machine, so
+// nothing a project does can reach the relay's own secrets.
+//
+// Environment:
+//   GITHUB_TOKEN     a fine-grained token with Actions: write on the runner repo
+//   GITHUB_REPO      owner/name of the runner repo
+//   WORKFLOW_FILE    the workflow file name, e.g. runner.yml
+//   WORKFLOW_REF     the branch to run from, default main
+//   SHARED_SECRET    the word the workflow must present, and the app must not
+//   PORT             default 8080
+//   CACHE_TTL_SECONDS  how long a saved answer may be reused, default 600
+//   CACHE_ENABLED    "true" to answer a repeat of the same project from the
+//                    saved answer, default false
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+const int maxBodyBytes = 4 * 1024 * 1024;
+const int maxFileBytes = 1024 * 1024;
+const int maxFiles = 40;
+const int maxProjectBytes = 2 * 1024 * 1024;
+const int maxPubspecBytes = 8 * 1024;
+const int maxJobs = 200;
+
+final String githubToken = Platform.environment['GITHUB_TOKEN'] ?? '';
+final String githubRepo = Platform.environment['GITHUB_REPO'] ?? '';
+final String workflowFile = Platform.environment['WORKFLOW_FILE'] ?? 'runner.yml';
+final String workflowRef = Platform.environment['WORKFLOW_REF'] ?? 'main';
+final String sharedSecret = Platform.environment['SHARED_SECRET'] ?? '';
+final int port = int.tryParse(Platform.environment['PORT'] ?? '') ?? 8080;
+final int cacheTtlSeconds =
+    int.tryParse(Platform.environment['CACHE_TTL_SECONDS'] ?? '') ?? 600;
+final bool cacheEnabled =
+    (Platform.environment['CACHE_ENABLED'] ?? 'false').toLowerCase() == 'true';
+
+/// One project as the runner needs it.
+class Project {
+  Project({required this.entry, required this.pubspec, required this.files});
+
+  final String entry;
+  final String pubspec;
+  final Map<String, String> files;
+
+  /// The same project written the same way is the same key, so a repeat can be
+  /// answered from the saved result.
+  String get hash {
+    final paths = files.keys.toList()..sort();
+    final buffer = StringBuffer()
+      ..write(entry)
+      ..write('\u0000')
+      ..write(pubspec);
+    for (final path in paths) {
+      buffer
+        ..write('\u0000')
+        ..write(path)
+        ..write('\u0001')
+        ..write(files[path]);
+    }
+    return _sha256Hex(utf8.encode(buffer.toString()));
+  }
+}
+
+/// One run of one project, from the request to the answer.
+class Job {
+  Job({required this.id, required this.project, required this.createdAt});
+
+  final String id;
+  final Project project;
+  final DateTime createdAt;
+  String status = 'running';
+  Map<String, Object?>? result;
+  DateTime? finishedAt;
+}
+
+final Map<String, Job> jobs = <String, Job>{};
+final Map<String, ({Map<String, Object?> result, DateTime at})> saved =
+    <String, ({Map<String, Object?> result, DateTime at})>{};
+
+Future<void> main(List<String> arguments) async {
+  if (arguments.contains('--selftest')) {
+    // The hash is what makes a repeated project a cache hit, so it is checked
+    // against the published value for "abc".
+    const expected =
+        'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad';
+    final got = _sha256Hex(utf8.encode('abc'));
+    stdout.writeln(got == expected ? 'sha256 ok' : 'sha256 WRONG: $got');
+    exit(got == expected ? 0 : 1);
+  }
+  final server = await HttpServer.bind(InternetAddress.anyIPv4, port);
+  stdout.writeln('dartia relay listening on $port');
+  await for (final request in server) {
+    unawaited(_handle(request));
+  }
+}
+
+Future<void> _handle(HttpRequest request) async {
+  try {
+    final path = request.uri.path;
+    if (request.method == 'GET' && path == '/health') {
+      return _json(request.response, 200, {'ok': true});
+    }
+    if (request.method == 'POST' && path == '/run') {
+      return await _startJob(request);
+    }
+    if (request.method == 'GET' && path.startsWith('/job/')) {
+      return _handOutJob(request, path.substring('/job/'.length));
+    }
+    if (request.method == 'POST' && path.startsWith('/result/')) {
+      return await _takeResult(request, path.substring('/result/'.length));
+    }
+    if (request.method == 'GET' && path.startsWith('/result/')) {
+      return _readResult(request, path.substring('/result/'.length));
+    }
+    return _json(request.response, 404, {'error': 'no such path'});
+  } on Object catch (error) {
+    stderr.writeln('request failed: $error');
+    try {
+      return _json(request.response, 500, {'error': '$error'});
+    } on Object {
+      return;
+    }
+  }
+}
+
+/// The app asks for a run.
+Future<void> _startJob(HttpRequest request) async {
+  final body = await _readBody(request);
+  if (body == null) return _json(request.response, 413, {'error': 'too big'});
+  final Object? decoded;
+  try {
+    decoded = jsonDecode(body);
+  } on FormatException {
+    return _json(request.response, 400, {'error': 'not JSON'});
+  }
+  if (decoded is! Map) return _json(request.response, 400, {'error': 'not JSON'});
+  final project = _projectFrom(decoded);
+  if (project is String) {
+    return _json(request.response, 400, {'error': project});
+  }
+  final parsed = project as Project;
+  final hash = parsed.hash;
+
+  if (cacheEnabled) {
+    final hit = saved[hash];
+    if (hit != null &&
+        DateTime.now().difference(hit.at).inSeconds <= cacheTtlSeconds) {
+      return _json(request.response, 200, {
+        'status': 'done',
+        'cached': true,
+        'result': hit.result,
+      });
+    }
+  }
+
+  _trim();
+  final id = '${DateTime.now().microsecondsSinceEpoch}-${jobs.length}';
+  jobs[id] = Job(id: id, project: parsed, createdAt: DateTime.now());
+  final dispatched = await _dispatch(id);
+  if (dispatched != null) {
+    jobs.remove(id);
+    return _json(request.response, 502, {'error': dispatched});
+  }
+  return _json(request.response, 202, {
+    'status': 'running',
+    'jobId': id,
+    'cached': false,
+  });
+}
+
+/// The runner asks for the project it was told to run.
+void _handOutJob(HttpRequest request, String id) {
+  if (!_authorised(request)) {
+    return _json(request.response, 403, {'error': 'no'});
+  }
+  final job = jobs[id];
+  if (job == null) return _json(request.response, 404, {'error': 'no such job'});
+  return _json(request.response, 200, {
+    'entry': job.project.entry,
+    'pubspec': job.project.pubspec,
+    'files': [
+      for (final entry in job.project.files.entries)
+        {'path': entry.key, 'content': entry.value},
+    ],
+  });
+}
+
+/// The runner reports what happened.
+Future<void> _takeResult(HttpRequest request, String id) async {
+  if (!_authorised(request)) {
+    return _json(request.response, 403, {'error': 'no'});
+  }
+  final job = jobs[id];
+  if (job == null) return _json(request.response, 404, {'error': 'no such job'});
+  final body = await _readBody(request);
+  if (body == null) return _json(request.response, 413, {'error': 'too big'});
+  final Object? decoded;
+  try {
+    decoded = jsonDecode(body);
+  } on FormatException {
+    return _json(request.response, 400, {'error': 'not JSON'});
+  }
+  final result = decoded is Map
+      ? Map<String, Object?>.from(decoded)
+      : <String, Object?>{'error': 'the runner sent something odd'};
+  job
+    ..status = 'done'
+    ..result = result
+    ..finishedAt = DateTime.now();
+  saved[job.project.hash] = (result: result, at: DateTime.now());
+  return _json(request.response, 200, {'ok': true});
+}
+
+/// The app asks whether its run is done.
+void _readResult(HttpRequest request, String id) {
+  final job = jobs[id];
+  if (job == null) return _json(request.response, 404, {'error': 'no such job'});
+  return _json(request.response, 200, {
+    'status': job.status,
+    'result': job.result,
+    'seconds': DateTime.now().difference(job.createdAt).inSeconds,
+  });
+}
+
+Future<String?> _dispatch(String id) async {
+  if (githubToken.isEmpty || githubRepo.isEmpty) {
+    return 'the relay has no GITHUB_TOKEN or GITHUB_REPO';
+  }
+  final client = HttpClient();
+  try {
+    final uri = Uri.https(
+      'api.github.com',
+      '/repos/$githubRepo/actions/workflows/$workflowFile/dispatches',
+    );
+    final request = await client.postUrl(uri);
+    request.headers
+      ..set(HttpHeaders.authorizationHeader, 'Bearer $githubToken')
+      ..contentType = ContentType.json
+      ..set(HttpHeaders.acceptHeader, 'application/vnd.github+json')
+      ..set('X-GitHub-Api-Version', '2022-11-28');
+    request.add(
+      utf8.encode(
+        jsonEncode({
+          'ref': workflowRef,
+          'inputs': {'job_id': id},
+        }),
+      ),
+    );
+    final response = await request.close();
+    final text = await response.transform(utf8.decoder).join();
+    if (response.statusCode >= 300) {
+      return 'GitHub answered ${response.statusCode}: ${text.trim()}';
+    }
+    return null;
+  } on Object catch (error) {
+    return 'could not reach GitHub: $error';
+  } finally {
+    client.close(force: true);
+  }
+}
+
+Project? _validate(Map body) {
+  final entry = body['entry'];
+  final pubspec = body['pubspec'];
+  final files = body['files'];
+  if (entry is! String || entry.isEmpty) return null;
+  if (pubspec is! String || utf8.encode(pubspec).length > maxPubspecBytes) {
+    return null;
+  }
+  if (files is! List || files.isEmpty || files.length > maxFiles) return null;
+  final map = <String, String>{};
+  var total = 0;
+  for (final file in files) {
+    if (file is! Map) return null;
+    final path = file['path'];
+    final content = file['content'];
+    if (path is! String || content is! String) return null;
+    if (path.isEmpty || path.startsWith('/') || path.contains('..')) {
+      return null;
+    }
+    final size = utf8.encode(content).length;
+    if (size > maxFileBytes) return null;
+    total += size;
+    map[path] = content;
+  }
+  if (total > maxProjectBytes) return null;
+  if (!map.containsKey(entry)) return null;
+  return Project(entry: entry, pubspec: pubspec, files: map);
+}
+
+/// A [Project], or the sentence saying why the request was refused.
+Object _projectFrom(Map body) {
+  final project = _validate(body);
+  if (project != null) return project;
+  return 'a project needs an entry file, a pubspec under ${maxPubspecBytes ~/ 1024} KB, '
+      'and 1 to $maxFiles files of at most ${maxFileBytes ~/ 1024} KB each, '
+      'adding up to at most ${maxProjectBytes ~/ (1024 * 1024)} MB.';
+}
+
+bool _authorised(HttpRequest request) {
+  if (sharedSecret.isEmpty) return false;
+  final given =
+      request.headers.value('x-relay-secret') ?? request.uri.queryParameters['secret'] ?? '';
+  return given == sharedSecret;
+}
+
+Future<String?> _readBody(HttpRequest request) async {
+  final builder = BytesBuilder(copy: false);
+  await for (final chunk in request) {
+    builder.add(chunk);
+    if (builder.length > maxBodyBytes) return null;
+  }
+  return utf8.decode(builder.takeBytes(), allowMalformed: true);
+}
+
+/// Keeps the memory bounded: the oldest finished job goes first.
+void _trim() {
+  if (jobs.length < maxJobs) return;
+  final finished = jobs.values.where((job) => job.status == 'done').toList()
+    ..sort((a, b) => a.createdAt.compareTo(b.createdAt));
+  for (final job in finished.take(finished.length - maxJobs ~/ 2)) {
+    jobs.remove(job.id);
+  }
+}
+
+void _json(HttpResponse response, int status, Map<String, Object?> body) {
+  response
+    ..statusCode = status
+    ..headers.contentType = ContentType.json
+    ..write(jsonEncode(body));
+  unawaited(response.close());
+}
+
+String _sha256Hex(List<int> bytes) {
+  // A small SHA-256, so the relay needs no packages at all.
+  const k = <int>[
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1,
+    0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
+    0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
+    0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
+    0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+    0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+    0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
+    0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+    0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ];
+  var h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+  var h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+  final message = List<int>.of(bytes)..add(0x80);
+  while (message.length % 64 != 56) {
+    message.add(0);
+  }
+  final bitLength = bytes.length * 8;
+  for (var i = 7; i >= 0; i--) {
+    message.add((bitLength >> (i * 8)) & 0xff);
+  }
+  int rotr(int x, int n) => ((x >> n) | (x << (32 - n))) & 0xffffffff;
+  for (var chunk = 0; chunk < message.length; chunk += 64) {
+    final w = List<int>.filled(64, 0);
+    for (var i = 0; i < 16; i++) {
+      final base = chunk + i * 4;
+      w[i] = (message[base] << 24) |
+          (message[base + 1] << 16) |
+          (message[base + 2] << 8) |
+          message[base + 3];
+    }
+    for (var i = 16; i < 64; i++) {
+      final s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+      final s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) & 0xffffffff;
+    }
+    var a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    for (var i = 0; i < 64; i++) {
+      final s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      final ch = (e & f) ^ ((~e) & g);
+      final t1 = (h + s1 + ch + k[i] + w[i]) & 0xffffffff;
+      final s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      final maj = (a & b) ^ (a & c) ^ (b & c);
+      final t2 = (s0 + maj) & 0xffffffff;
+      h = g;
+      g = f;
+      f = e;
+      e = (d + t1) & 0xffffffff;
+      d = c;
+      c = b;
+      b = a;
+      a = (t1 + t2) & 0xffffffff;
+    }
+    h0 = (h0 + a) & 0xffffffff;
+    h1 = (h1 + b) & 0xffffffff;
+    h2 = (h2 + c) & 0xffffffff;
+    h3 = (h3 + d) & 0xffffffff;
+    h4 = (h4 + e) & 0xffffffff;
+    h5 = (h5 + f) & 0xffffffff;
+    h6 = (h6 + g) & 0xffffffff;
+    h7 = (h7 + h) & 0xffffffff;
+  }
+  return [
+    h0, h1, h2, h3, h4, h5, h6, h7,
+  ].map((value) => value.toRadixString(16).padLeft(8, '0')).join();
+}

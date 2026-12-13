@@ -1,0 +1,17 @@
+# Packages kept in the runner's cache so a first run does not pay for them.
+# Adding one here makes the very first run of a project that uses it fast.
+name: dartia_warm_cache
+publish_to: none
+environment:
+  sdk: ^3.0.0
+dependencies:
+  path: ^1.9.0
+  collection: ^1.18.0
+  intl: ^0.19.0
+  http: ^1.2.0
+  args: ^2.5.0
+  meta: ^1.12.0
+  crypto: ^3.0.3
+  uuid: ^4.3.0
+  yaml: ^3.1.2
+  csv: ^6.0.0

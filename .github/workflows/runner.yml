@@ -1,0 +1,134 @@
+name: Dartia runner
+
+# One run of one project, on a machine that is thrown away afterwards.
+#
+# The relay dispatches this workflow with the job id, hands over the project
+# when asked, and takes the answer. Nothing here runs on the relay, and nothing
+# the project does outlives this job.
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: The job the relay is waiting for
+        required: true
+
+concurrency:
+  group: runner-${{ inputs.job_id }}
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    env:
+      RELAY_URL: ${{ secrets.RELAY_URL }}
+      RELAY_SECRET: ${{ secrets.RELAY_SECRET }}
+      JOB_ID: ${{ inputs.job_id }}
+      # Limits the runner enforces itself, on top of the job's own timeout.
+      RUN_SECONDS: '10'
+      MEMORY_KB: '524288'
+      OUTPUT_BYTES: '65536'
+    steps:
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: stable
+
+      - name: Ask the relay for the project
+        run: |
+          set -euo pipefail
+          mkdir -p project
+          curl -fsS --retry 5 --retry-delay 3 \
+            -H "x-relay-secret: $RELAY_SECRET" \
+            "$RELAY_URL/job/$JOB_ID" -o job.json
+          python3 - <<'PY'
+          import json, pathlib
+          job = json.load(open('job.json'))
+          root = pathlib.Path('project')
+          for entry in job['files']:
+              path = (root / entry['path']).resolve()
+              if root.resolve() not in path.parents:
+                  raise SystemExit('a file tried to leave the project folder')
+              path.parent.mkdir(parents=True, exist_ok=True)
+              path.write_text(entry['content'])
+          (root / 'pubspec.yaml').write_text(job['pubspec'])
+          pathlib.Path('entry.txt').write_text(job['entry'])
+          PY
+          cp project/pubspec.yaml pubspec.sent.yaml
+
+      - name: Restore the package cache
+        id: pubcache
+        uses: actions/cache@v4
+        with:
+          path: ~/.pub-cache
+          # The app sends a pubspec, not a lock file, so the key is the
+          # pubspec itself; any earlier cache is a usable starting point.
+          key: pub-${{ hashFiles('pubspec.sent.yaml') }}
+          restore-keys: |
+            pub-
+
+      - name: Keep the popular packages warm
+        run: |
+          set -euo pipefail
+          cp -r warm .warm
+          cd .warm
+          dart pub get --no-precompile
+
+      - name: Resolve, compile and run
+        run: |
+          set -uo pipefail
+          cd project
+          : > ../stdout.txt
+          : > ../stderr.txt
+          status=0
+
+          if ! dart pub get --no-precompile > ../stderr.txt 2>&1; then
+            echo "PUBFAILED" >> ../stderr.txt
+            status=254
+          else
+            if ! dart compile exe "$(cat ../entry.txt)" -o /tmp/app >> ../stderr.txt 2>&1; then
+              status=254
+            else
+              # The program gets a hard time limit, a memory ceiling and a cap
+              # on the size of any file it writes.
+              ( ulimit -v "$MEMORY_KB"; ulimit -f 4096; \
+                timeout --signal=KILL "${RUN_SECONDS}s" /tmp/app ) \
+                > ../stdout.txt 2> ../stderr.txt
+              status=$?
+              if [ "$status" -eq 137 ]; then status=124; fi
+            fi
+          fi
+
+          echo "$status" > ../exit.txt
+          exit 0
+
+      - name: Report the answer
+        if: always()
+        run: |
+          set -uo pipefail
+          python3 - <<'PY'
+          import json, os, pathlib, urllib.request
+
+          def read(name):
+              path = pathlib.Path(name)
+              return path.read_text(errors='replace') if path.exists() else ''
+
+          limit = int(os.environ.get('OUTPUT_BYTES', '65536'))
+          exit_text = read('exit.txt').strip()
+          result = {
+              'output': read('stdout.txt')[:limit],
+              'error': read('stderr.txt')[:limit],
+              'exitCode': int(exit_text) if exit_text.isdigit() else 1,
+              'truncated': len(read('stdout.txt')) > limit,
+              'runner': 'github-actions',
+          }
+          if result['exitCode'] == 124:
+              result['error'] = (result['error'] + '\nThe program was stopped after '
+                                 + os.environ.get('RUN_SECONDS', '10') + ' seconds.').strip()
+          url = os.environ['RELAY_URL'].rstrip('/') + '/result/' + os.environ['JOB_ID']
+          body = json.dumps(result).encode()
+          request = urllib.request.Request(url, data=body, method='POST', headers={
+              'Content-Type': 'application/json',
+              'x-relay-secret': os.environ['RELAY_SECRET'],
+          })
+          with urllib.request.urlopen(request, timeout=30) as response:
+              print('relay answered', response.status)
+          PY
