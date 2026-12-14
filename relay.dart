@@ -321,7 +321,19 @@ Future<void> _runHere(Job job) async {
     // cannot read this process's memory or its environment. An empty EXEC_USER
     // runs it as the relay's own user, which is only for running the relay on a
     // laptop; the container sets it to nobody.
-    final sandboxed = execUser.isNotEmpty;
+    final runuser = _runuserPath();
+    final sandboxed = execUser.isNotEmpty && runuser != null;
+    if (execUser.isNotEmpty && runuser == null) {
+      _finish(job, {
+        'output': '',
+        'error': 'The relay has no runuser to drop privileges with, so it will '
+            'not run a project as another user.',
+        'exitCode': 1,
+        'truncated': false,
+        'runner': 'relay',
+      });
+      return;
+    }
     if (sandboxed) {
       await Process.run('chown', ['-R', '$execUser:$execGroup', root]);
     }
@@ -341,7 +353,7 @@ Future<void> _runHere(Job job) async {
     };
     final process = sandboxed
         ? await Process.start(
-            'runuser',
+            runuser,
             ['-u', execUser, '--', 'bash', '-c', script],
             workingDirectory: root,
             environment: runEnvironment,
@@ -393,6 +405,19 @@ Future<void> _runHere(Job job) async {
       }
     }
   }
+}
+
+/// Where `runuser` lives. It is in /usr/sbin on Debian, which is not on the
+/// PATH the relay runs with, so the path is found rather than assumed.
+String? _runuserPath() {
+  for (final path in const [
+    '/usr/sbin/runuser',
+    '/usr/bin/runuser',
+    '/sbin/runuser',
+  ]) {
+    if (File(path).existsSync()) return path;
+  }
+  return null;
 }
 
 /// Records the answer, in the same shape the runner sends back.
