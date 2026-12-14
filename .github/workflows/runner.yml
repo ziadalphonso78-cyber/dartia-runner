@@ -76,7 +76,7 @@ jobs:
           fi
           cp -r warm .warm
           cd .warm
-          dart pub get --no-precompile
+          dart pub get
 
       - name: Resolve, compile and run
         run: |
@@ -86,7 +86,7 @@ jobs:
           : > ../stderr.txt
           status=0
 
-          if ! dart pub get --no-precompile > ../stderr.txt 2>&1; then
+          if ! dart pub get > ../stderr.txt 2>&1; then
             echo "PUBFAILED" >> ../stderr.txt
             status=254
           else
