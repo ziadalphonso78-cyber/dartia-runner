@@ -29,6 +29,8 @@ jobs:
       MEMORY_KB: '524288'
       OUTPUT_BYTES: '65536'
     steps:
+      - uses: actions/checkout@v4
+
       - uses: dart-lang/setup-dart@v1
         with:
           sdk: stable
@@ -68,6 +70,10 @@ jobs:
       - name: Keep the popular packages warm
         run: |
           set -euo pipefail
+          if [ ! -d warm ]; then
+            echo 'no warm folder in the repo; skipping the warm-up'
+            exit 0
+          fi
           cp -r warm .warm
           cd .warm
           dart pub get --no-precompile
