@@ -25,6 +25,7 @@ const int maxFileBytes = 1024 * 1024;
 const int maxFiles = 40;
 const int maxProjectBytes = 2 * 1024 * 1024;
 const int maxPubspecBytes = 8 * 1024;
+const int maxOutputBytes = 64 * 1024;
 const int maxJobs = 200;
 
 final String githubToken = Platform.environment['GITHUB_TOKEN'] ?? '';
@@ -36,6 +37,30 @@ final int cacheTtlSeconds =
     int.tryParse(Platform.environment['CACHE_TTL_SECONDS'] ?? '') ?? 600;
 final bool cacheEnabled =
     (Platform.environment['CACHE_ENABLED'] ?? 'false').toLowerCase() == 'true';
+
+/// A run that happens here, in this container, instead of on a machine that has
+/// to start first. The relay is already awake because someone asked it
+/// something; a fresh Actions machine spends twenty seconds becoming ready, and
+/// a run here takes about three.
+final bool execLocal =
+    (Platform.environment['EXEC_LOCAL'] ?? 'true').toLowerCase() != 'false';
+final String dartBin =
+    Platform.environment['DART_BIN'] ?? '/usr/lib/dart/bin/dart';
+final String pubCache =
+    Platform.environment['PUB_CACHE'] ?? '/opt/pub-cache';
+final int execSeconds =
+    int.tryParse(Platform.environment['EXEC_SECONDS'] ?? '') ?? 10;
+final int execHeapMb =
+    int.tryParse(Platform.environment['EXEC_HEAP_MB'] ?? '') ?? 200;
+final String execUser = Platform.environment['EXEC_USER'] ?? 'nobody';
+final String execGroup = Platform.environment['EXEC_GROUP'] ?? 'nogroup';
+
+/// One run at a time: a free instance has half a gigabyte, and the relay has to
+/// keep living in it. A second run waits its turn — a turn is about a second —
+/// instead of taking the memory the first one is using.
+const int maxLocalRuns = 1;
+int localRuns = 0;
+final List<Job> localQueue = <Job>[];
 
 /// One project as the runner needs it.
 class Project {
@@ -164,10 +189,14 @@ Future<void> _startJob(HttpRequest request) async {
   // anyone to read off a screen.
   final id = _token();
   jobs[id] = Job(id: id, project: parsed, createdAt: DateTime.now());
-  final dispatched = await _dispatch(id);
-  if (dispatched != null) {
-    jobs.remove(id);
-    return _json(request.response, 502, {'error': dispatched});
+  if (execLocal) {
+    _startHere(jobs[id]!);
+  } else {
+    final dispatched = await _dispatch(id);
+    if (dispatched != null) {
+      jobs.remove(id);
+      return _json(request.response, 502, {'error': dispatched});
+    }
   }
   return _json(request.response, 202, {
     'status': 'running',
@@ -225,6 +254,181 @@ void _readResult(HttpRequest request, String id) {
     'result': job.result,
     'seconds': DateTime.now().difference(job.createdAt).inSeconds,
   });
+}
+
+/// Starts a run in this container, or queues it behind the ones already going.
+void _startHere(Job job) {
+  if (localRuns >= maxLocalRuns) {
+    localQueue.add(job);
+    return;
+  }
+  localRuns++;
+  unawaited(
+    _runHere(job).whenComplete(() {
+      localRuns--;
+      if (localQueue.isNotEmpty) _startHere(localQueue.removeAt(0));
+    }),
+  );
+}
+
+/// Resolves the project's packages from the cache the image was built with, then
+/// runs it as another user with a memory ceiling, a time limit and a cap on the
+/// size of any file it writes.
+///
+/// The project never sees the relay's environment: the process is started
+/// without it, under a user that cannot read this one's memory, so the token in
+/// GITHUB_TOKEN is not something a project can reach.
+Future<void> _runHere(Job job) async {
+  Directory? dir;
+  try {
+    dir = await Directory.systemTemp.createTemp('dartia-run-');
+    final root = dir.path;
+    for (final entry in job.project.files.entries) {
+      final target = File('$root/${entry.key}');
+      await target.parent.create(recursive: true);
+      await target.writeAsString(entry.value);
+    }
+    await File('$root/pubspec.yaml').writeAsString(job.project.pubspec);
+
+    final environment = <String, String>{
+      'PATH': '/usr/lib/dart/bin:/usr/local/bin:/usr/bin:/bin',
+      'HOME': root,
+      'PUB_CACHE': pubCache,
+      'TMPDIR': '/tmp',
+    };
+
+    if (job.project.pubspec.trim().isNotEmpty) {
+      final pub = await Process.run(
+        dartBin,
+        const ['pub', 'get'],
+        workingDirectory: root,
+        environment: environment,
+        includeParentEnvironment: false,
+      ).timeout(const Duration(seconds: 60));
+      if (pub.exitCode != 0) {
+        _finish(job, {
+          'output': '',
+          'error': '${pub.stdout}${pub.stderr}'.trim() + '\nPUBFAILED',
+          'exitCode': 254,
+          'truncated': false,
+          'runner': 'relay',
+        });
+        return;
+      }
+    }
+
+    // The project runs as another user: same machine, different identity, so it
+    // cannot read this process's memory or its environment. An empty EXEC_USER
+    // runs it as the relay's own user, which is only for running the relay on a
+    // laptop; the container sets it to nobody.
+    final sandboxed = execUser.isNotEmpty;
+    if (sandboxed) {
+      await Process.run('chown', ['-R', '$execUser:$execGroup', root]);
+    }
+
+    // A virtual-memory ulimit is not something the Dart VM survives: it maps
+    // far more address space than it uses. The ceiling is put on the heap the
+    // VM is allowed to grow instead, and the file-size and time limits stay.
+    const script = r'ulimit -f 4096; '
+        r'exec timeout --signal=KILL "${RUN_SECONDS}s" "$DART" '
+        r'--old_gen_heap_size="$HEAP_MB" run "$ENTRY"';
+    final runEnvironment = <String, String>{
+      ...environment,
+      'HEAP_MB': '$execHeapMb',
+      'RUN_SECONDS': '$execSeconds',
+      'DART': dartBin,
+      'ENTRY': job.project.entry,
+    };
+    final process = sandboxed
+        ? await Process.start(
+            'runuser',
+            ['-u', execUser, '--', 'bash', '-c', script],
+            workingDirectory: root,
+            environment: runEnvironment,
+            includeParentEnvironment: false,
+          )
+        : await Process.start(
+            'bash',
+            ['-c', script],
+            workingDirectory: root,
+            environment: runEnvironment,
+            includeParentEnvironment: false,
+          );
+
+    final out = _Collector(maxOutputBytes);
+    final err = _Collector(maxOutputBytes);
+    final done = process.exitCode;
+    process.stdout.listen(out.add);
+    process.stderr.listen(err.add);
+    var code = await done;
+    var error = err.text;
+    // A run that was stopped by a signal is the time limit, whether the shell
+    // reported it as 137 or the process came back killed.
+    if (code < 0 || code == 137 || code == 143) {
+      code = 124;
+      error = '$error\nThe program was stopped after $execSeconds seconds.'.trim();
+    }
+    _finish(job, {
+      'output': out.text,
+      'error': error,
+      'exitCode': code,
+      'truncated': out.overflow || err.overflow,
+      'runner': 'relay',
+    });
+  } on Object catch (failure) {
+    _finish(job, {
+      'output': '',
+      'error': 'The relay could not run the project: $failure',
+      'exitCode': 1,
+      'truncated': false,
+      'runner': 'relay',
+    });
+  } finally {
+    if (dir != null) {
+      try {
+        await dir.delete(recursive: true);
+      } on Object {
+        // A file the program left behind that will not delete is not a reason
+        // to lose the answer; the container is thrown away anyway.
+      }
+    }
+  }
+}
+
+/// Records the answer, in the same shape the runner sends back.
+void _finish(Job job, Map<String, Object?> result) {
+  job
+    ..status = 'done'
+    ..result = result
+    ..finishedAt = DateTime.now();
+  if (cacheEnabled) {
+    saved[job.project.hash] = (result: result, at: DateTime.now());
+  }
+}
+
+/// Keeps the first [limit] bytes of a stream, and remembers that there was more.
+class _Collector {
+  _Collector(this.limit);
+
+  final int limit;
+  final BytesBuilder _bytes = BytesBuilder(copy: false);
+  bool overflow = false;
+
+  void add(List<int> chunk) {
+    final room = limit - _bytes.length;
+    if (room <= 0) {
+      overflow = true;
+      return;
+    }
+    if (chunk.length > room) {
+      overflow = true;
+      _bytes.add(chunk.sublist(0, room));
+    } else {
+      _bytes.add(chunk);
+    }
+  }
+
+  String get text => utf8.decode(_bytes.takeBytes(), allowMalformed: true);
 }
 
 Future<String?> _dispatch(String id) async {

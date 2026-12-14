@@ -1,0 +1,13 @@
+# The packages a project is most likely to import. They are resolved when the
+# image is built, so a run that needs one finds it on disk instead of waiting
+# for pub.dev.
+name: warm
+environment:
+  sdk: ^3.0.0
+dependencies:
+  path: any
+  collection: any
+  args: any
+  yaml: any
+  http: any
+  intl: any
