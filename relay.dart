@@ -102,6 +102,12 @@ class Job {
 }
 
 final Map<String, Job> jobs = <String, Job>{};
+/// The package_config.json a pubspec resolved to, so a project that imports the
+/// same packages does not resolve them again: on a small instance the resolution
+/// is most of a run.
+final Map<String, String> packageConfigs = <String, String>{};
+const int maxPackageConfigs = 50;
+
 final Map<String, ({Map<String, Object?> result, DateTime at})> saved =
     <String, ({Map<String, Object?> result, DateTime at})>{};
 
@@ -297,25 +303,51 @@ Future<void> _runHere(Job job) async {
       'TMPDIR': '/tmp',
     };
 
+    final clock = Stopwatch()..start();
     if (job.project.pubspec.trim().isNotEmpty) {
-      final pub = await Process.run(
-        dartBin,
-        const ['pub', 'get'],
-        workingDirectory: root,
-        environment: environment,
-        includeParentEnvironment: false,
-      ).timeout(const Duration(seconds: 60));
-      if (pub.exitCode != 0) {
-        _finish(job, {
-          'output': '',
-          'error': '${pub.stdout}${pub.stderr}'.trim() + '\nPUBFAILED',
-          'exitCode': 254,
-          'truncated': false,
-          'runner': 'relay',
-        });
-        return;
+      final known = packageConfigs[job.project.pubspec];
+      if (known != null) {
+        final tool = Directory('$root/.dart_tool');
+        await tool.create(recursive: true);
+        await File('${tool.path}/package_config.json').writeAsString(known);
+      } else {
+        // The cache the image was built with covers the common packages, so the
+        // first try is offline and costs almost nothing. A package it does not
+        // have is fetched the ordinary way instead of failing the run.
+        var pub = await Process.run(
+          dartBin,
+          const ['pub', 'get', '--offline'],
+          workingDirectory: root,
+          environment: environment,
+          includeParentEnvironment: false,
+        ).timeout(const Duration(seconds: 60));
+        if (pub.exitCode != 0) {
+          pub = await Process.run(
+            dartBin,
+            const ['pub', 'get'],
+            workingDirectory: root,
+            environment: environment,
+            includeParentEnvironment: false,
+          ).timeout(const Duration(seconds: 60));
+        }
+        if (pub.exitCode != 0) {
+          _finish(job, {
+            'output': '',
+            'error': '${pub.stdout}${pub.stderr}'.trim() + '\nPUBFAILED',
+            'exitCode': 254,
+            'truncated': false,
+            'runner': 'relay',
+          });
+          return;
+        }
+        final config = File('$root/.dart_tool/package_config.json');
+        if (await config.exists()) {
+          if (packageConfigs.length >= maxPackageConfigs) packageConfigs.clear();
+          packageConfigs[job.project.pubspec] = await config.readAsString();
+        }
       }
     }
+    final resolveMs = clock.elapsedMilliseconds;
 
     // The project runs as another user: same machine, different identity, so it
     // cannot read this process's memory or its environment. An empty EXEC_USER
@@ -387,6 +419,10 @@ Future<void> _runHere(Job job) async {
       'truncated': out.overflow || err.overflow,
       'runner': 'relay',
     });
+    stdout.writeln(
+      'job ${job.id.substring(0, 8)}: packages ${resolveMs}ms, '
+      'run ${clock.elapsedMilliseconds - resolveMs}ms',
+    );
   } on Object catch (failure) {
     _finish(job, {
       'output': '',
