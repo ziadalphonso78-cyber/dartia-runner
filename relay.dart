@@ -373,9 +373,13 @@ Future<void> _runHere(Job job) async {
     // A virtual-memory ulimit is not something the Dart VM survives: it maps
     // far more address space than it uses. The ceiling is put on the heap the
     // VM is allowed to grow instead, and the file-size and time limits stay.
+    // The file is run directly rather than through `dart run`: the run command
+    // asks pub whether the packages are still current, and pub writes into the
+    // shared cache, which the project's user may not touch. A plain script is
+    // resolved from the package_config.json that is already there.
     const script = r'ulimit -f 4096; '
         r'exec timeout --signal=KILL "${RUN_SECONDS}s" "$DART" '
-        r'--old_gen_heap_size="$HEAP_MB" run "$ENTRY"';
+        r'--old_gen_heap_size="$HEAP_MB" "$ENTRY"';
     final runEnvironment = <String, String>{
       ...environment,
       'HEAP_MB': '$execHeapMb',
