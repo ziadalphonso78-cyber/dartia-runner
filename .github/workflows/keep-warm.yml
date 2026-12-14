@@ -1,0 +1,37 @@
+name: Keep the relay awake
+
+# Render's free plan stops a web service after 15 minutes without traffic, and
+# the next request then waits for the machine to start before anything happens.
+# This asks for /health often enough that a run never finds the relay asleep.
+#
+# Actions minutes on a public repository are free, and a ping is a few seconds
+# of one. GitHub can delay a scheduled run when the queues are busy, so the
+# interval is 5 minutes: even a late one still lands inside Render's 15.
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      RELAY_URL: ${{ secrets.RELAY_URL || 'https://dartia-relay.onrender.com' }}
+    steps:
+      - name: Ask the relay for its health
+        run: |
+          set -euo pipefail
+          # The first request after a sleep is the slow one, so the timeout is
+          # generous: this ping is also what starts the machine back up.
+          for attempt in 1 2 3; do
+            code=$(curl -s -o /tmp/health.json -w '%{http_code}' \
+              --max-time 100 --retry 2 --retry-delay 5 "$RELAY_URL/health" || true)
+            echo "attempt $attempt: $code $(cat /tmp/health.json 2>/dev/null || true)"
+            if [ "$code" = "200" ]; then
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "the relay did not answer with 200" >&2
+          exit 1
