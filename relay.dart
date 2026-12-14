@@ -55,6 +55,27 @@ final int execHeapMb =
 final String execUser = Platform.environment['EXEC_USER'] ?? 'nobody';
 final String execGroup = Platform.environment['EXEC_GROUP'] ?? 'nogroup';
 
+/// The compile cache: the kernel a project was compiled to, so the same code
+/// run again is a run and not another compile. Only the compile is kept — the
+/// answer is always produced by running the program — because what a program
+/// prints is not decided by its source alone.
+final bool compileCache =
+    (Platform.environment['COMPILE_CACHE'] ?? 'true').toLowerCase() != 'false';
+final String cacheDir =
+    Platform.environment['CACHE_DIR'] ?? '/tmp/dartia-kernel-cache';
+final int kernelTtlSeconds =
+    int.tryParse(Platform.environment['COMPILE_CACHE_TTL_SECONDS'] ?? '') ??
+    24 * 3600;
+final int cacheMaxBytes =
+    int.tryParse(Platform.environment['CACHE_MAX_BYTES'] ?? '') ??
+    256 * 1024 * 1024;
+final int cacheMaxEntries =
+    int.tryParse(Platform.environment['CACHE_MAX_ENTRIES'] ?? '') ?? 40;
+
+/// The Dart version the kernels were compiled with: a kernel is only good for
+/// the compiler that made it, so the version is part of every key.
+String? sdkVersion;
+
 /// One run at a time: a free instance has half a gigabyte, and the relay has to
 /// keep living in it. A second run waits its turn — a turn is about a second —
 /// instead of taking the memory the first one is using.
@@ -286,6 +307,7 @@ void _startHere(Job job) {
 /// GITHUB_TOKEN is not something a project can reach.
 Future<void> _runHere(Job job) async {
   Directory? dir;
+  var keepFolder = false;
   try {
     dir = await Directory.systemTemp.createTemp('dartia-run-');
     final root = dir.path;
@@ -349,6 +371,9 @@ Future<void> _runHere(Job job) async {
     }
     final resolveMs = clock.elapsedMilliseconds;
 
+    final key = await _cacheKey(job.project);
+    final cached = key == null ? null : await _cacheHit(key);
+
     // The project runs as another user: same machine, different identity, so it
     // cannot read this process's memory or its environment. An empty EXEC_USER
     // runs it as the relay's own user, which is only for running the relay on a
@@ -379,13 +404,13 @@ Future<void> _runHere(Job job) async {
     // resolved from the package_config.json that is already there.
     const script = r'ulimit -f 4096; '
         r'exec timeout --signal=KILL "${RUN_SECONDS}s" "$DART" '
-        r'--old_gen_heap_size="$HEAP_MB" "$ENTRY"';
+        r'--old_gen_heap_size="$HEAP_MB" "$TARGET"';
     final runEnvironment = <String, String>{
       ...environment,
       'HEAP_MB': '$execHeapMb',
       'RUN_SECONDS': '$execSeconds',
       'DART': dartBin,
-      'ENTRY': job.project.entry,
+      'TARGET': cached ?? job.project.entry,
     };
     final process = sandboxed
         ? await Process.start(
@@ -425,8 +450,20 @@ Future<void> _runHere(Job job) async {
     });
     stdout.writeln(
       'job ${job.id.substring(0, 8)}: packages ${resolveMs}ms, '
-      'run ${clock.elapsedMilliseconds - resolveMs}ms',
+      'run ${clock.elapsedMilliseconds - resolveMs}ms, '
+      'compile cache ${cached == null ? 'miss' : 'hit'}',
     );
+    // A project that just ran is a project likely to be run again, so its
+    // kernel is compiled now, in the background, while the answer is read. The
+    // folder has to outlive this function for that: the compile reads it.
+    if (cached == null &&
+        key != null &&
+        code != 254 &&
+        code != 124 &&
+        localRuns <= 1) {
+      keepFolder = true;
+      unawaited(_compileAndStore(root, key, job.project.entry));
+    }
   } on Object catch (failure) {
     _finish(job, {
       'output': '',
@@ -436,7 +473,7 @@ Future<void> _runHere(Job job) async {
       'runner': 'relay',
     });
   } finally {
-    if (dir != null) {
+    if (dir != null && !keepFolder) {
       try {
         await dir.delete(recursive: true);
       } on Object {
@@ -444,6 +481,146 @@ Future<void> _runHere(Job job) async {
         // to lose the answer; the container is thrown away anyway.
       }
     }
+  }
+}
+
+/// The key a project's kernel is stored under: everything that changes what the
+/// compiler produces. The Dart version is part of it because a kernel is only
+/// good for the compiler that made it; the entry, the pubspec and every file's
+/// path and text are the rest.
+Future<String?> _cacheKey(Project project) async {
+  if (!compileCache) return null;
+  final version = await _dartVersion();
+  if (version == null) return null;
+  final paths = project.files.keys.toList()..sort();
+  final buffer = StringBuffer()
+    ..write(version)
+    ..write('\u0000')
+    ..write(project.entry)
+    ..write('\u0000')
+    ..write(project.pubspec);
+  for (final path in paths) {
+    buffer
+      ..write('\u0000')
+      ..write(path)
+      ..write('\u0001')
+      ..write(project.files[path]);
+  }
+  return _sha256Hex(utf8.encode(buffer.toString()));
+}
+
+Future<String?> _dartVersion() async {
+  if (sdkVersion != null) return sdkVersion;
+  try {
+    final result = await Process.run(dartBin, const ['--version'])
+        .timeout(const Duration(seconds: 20));
+    final text = '${result.stdout}${result.stderr}'.trim();
+    sdkVersion = text.isEmpty ? null : text;
+  } on Object {
+    sdkVersion = null;
+  }
+  return sdkVersion;
+}
+
+/// The compiled kernel for [key], if one is there and still wanted. Touching it
+/// marks it as the most recently used, which is what eviction goes by.
+Future<String?> _cacheHit(String key) async {
+  if (!compileCache) return null;
+  final file = File('$cacheDir/$key.dill');
+  try {
+    if (!await file.exists()) return null;
+    final stat = await file.stat();
+    final age = DateTime.now().difference(stat.modified);
+    if (age.inSeconds > kernelTtlSeconds) {
+      await file.delete();
+      return null;
+    }
+    await file.setLastModified(DateTime.now());
+    return file.path;
+  } on Object {
+    return null;
+  }
+}
+
+/// Compiles the project to a kernel and keeps it, then lets the folder go.
+///
+/// This runs after the answer is already sent: the run it belongs to never
+/// waits for it. It is skipped while another run is going, because a free
+/// instance has one tenth of a core and a compile would be taken out of that
+/// run's time.
+Future<void> _compileAndStore(String root, String key, String entry) async {
+  final started = Stopwatch()..start();
+  final temp = File('$cacheDir/.$key.tmp');
+  try {
+    await Directory(cacheDir).create(recursive: true);
+    final result = await Process.run(
+      dartBin,
+      ['compile', 'kernel', entry, '-o', temp.path],
+      workingDirectory: root,
+      environment: <String, String>{
+        'PATH': '/usr/lib/dart/bin:/usr/local/bin:/usr/bin:/bin',
+        'HOME': root,
+        'PUB_CACHE': pubCache,
+        'TMPDIR': '/tmp',
+      },
+      includeParentEnvironment: false,
+    ).timeout(const Duration(seconds: 120));
+    if (result.exitCode != 0 || !await temp.exists()) {
+      await _quietDelete(temp.path);
+      return;
+    }
+    await temp.rename('$cacheDir/$key.dill');
+    await _evict();
+    stdout.writeln('compiled ${key.substring(0, 8)} in '
+        '${started.elapsedMilliseconds}ms');
+  } on Object catch (failure) {
+    await _quietDelete(temp.path);
+    stderr.writeln('could not keep a kernel for ${key.substring(0, 8)}: $failure');
+  } finally {
+    await _quietDeleteDir(root);
+  }
+}
+
+/// Keeps the cache inside its size and count limits, oldest used first out.
+Future<void> _evict() async {
+  try {
+    final entries = <({File file, DateTime used, int size})>[];
+    await for (final item in Directory(cacheDir).list()) {
+      if (item is! File || !item.path.endsWith('.dill')) continue;
+      final stat = await item.stat();
+      entries.add((file: item, used: stat.modified, size: stat.size));
+    }
+    entries.sort((a, b) => a.used.compareTo(b.used));
+    var total = entries.fold<int>(0, (sum, entry) => sum + entry.size);
+    var count = entries.length;
+    final now = DateTime.now();
+    for (final entry in entries) {
+      final expired = now.difference(entry.used).inSeconds > kernelTtlSeconds;
+      if (!expired && count <= cacheMaxEntries && total <= cacheMaxBytes) break;
+      total -= entry.size;
+      count -= 1;
+      await _quietDelete(entry.file.path);
+    }
+  } on Object {
+    // A cache that cannot be tidied is still a cache; nothing here is a reason
+    // to fail a run.
+  }
+}
+
+Future<void> _quietDelete(String path) async {
+  try {
+    final file = File(path);
+    if (await file.exists()) await file.delete();
+  } on Object {
+    // Ignored on purpose: the caller is a cache.
+  }
+}
+
+Future<void> _quietDeleteDir(String path) async {
+  try {
+    await Directory(path).delete(recursive: true);
+  } on Object {
+    // Ignored on purpose: the container is thrown away anyway.
   }
 }
 
