@@ -168,6 +168,12 @@ Future<void> _handle(HttpRequest request) async {
     if (request.method == 'GET' && path.startsWith('/result/')) {
       return _readResult(request, path.substring('/result/'.length));
     }
+    if (request.method == 'POST' && path == '/debug') {
+      return await _startDebug(request);
+    }
+    if (path.startsWith('/debug/')) {
+      return await _debugRoute(request, path.substring('/debug/'.length));
+    }
     return _json(request.response, 404, {'error': 'no such path'});
   } on Object catch (error) {
     stderr.writeln('request failed: $error');
@@ -875,4 +881,333 @@ String _sha256Hex(List<int> bytes) {
   return [
     h0, h1, h2, h3, h4, h5, h6, h7,
   ].map((value) => value.toRadixString(16).padLeft(8, '0')).join();
+}
+
+// ---------------------------------------------------------------------------
+// Debug sessions
+//
+// A run answers once and is gone. A debug session is the same project kept
+// alive, with the Dart VM service on a loopback port, so the app can stop on a
+// line, step, and read the stack. The process runs as its own user, in its own
+// folder, with an environment of four variables: it can read neither another
+// project's files nor this service's own credentials.
+// ---------------------------------------------------------------------------
+
+final String debugUser = Platform.environment['DEBUG_USER'] ?? 'debugger';
+final int debugSeconds =
+    int.tryParse(Platform.environment['DEBUG_SECONDS'] ?? '') ?? 180;
+final int debugIdleSeconds =
+    int.tryParse(Platform.environment['DEBUG_IDLE_SECONDS'] ?? '') ?? 60;
+
+/// One session at a time: the instance has half a gigabyte, and a debugger that
+/// has to share it with another debugger is two slow debuggers.
+DebugSession? debugSession;
+
+class DebugSession {
+  DebugSession({
+    required this.id,
+    required this.dir,
+    required this.process,
+    required this.servicePort,
+    required this.serviceToken,
+    required this.user,
+  }) {
+    wallClock = Timer(Duration(seconds: debugSeconds), () {
+      unawaited(close('the session reached its ${debugSeconds}s limit'));
+    });
+    idleClock = Timer.periodic(const Duration(seconds: 5), (_) {
+      if (DateTime.now().difference(lastTouched).inSeconds >= debugIdleSeconds) {
+        unawaited(close('nothing happened for ${debugIdleSeconds}s'));
+      }
+    });
+  }
+
+  final String id;
+  final Directory dir;
+  final Process process;
+  /// Known once the VM has printed where it listens.
+  int servicePort;
+  String serviceToken;
+  final String user;
+
+  final List<WebSocket> outputClients = <WebSocket>[];
+  final StringBuffer output = StringBuffer();
+  Timer? wallClock;
+  Timer? idleClock;
+  DateTime lastTouched = DateTime.now();
+  bool closed = false;
+
+  void touch() => lastTouched = DateTime.now();
+
+  void note(String text) {
+    if (output.length < maxOutputBytes) output.write(text);
+    for (final client in outputClients) {
+      try {
+        client.add(text);
+      } on Object {
+        // A client that went away is dropped by its own onDone.
+      }
+    }
+  }
+
+  Future<void> close(String reason) async {
+    if (closed) return;
+    closed = true;
+    wallClock?.cancel();
+    idleClock?.cancel();
+    if (identical(debugSession, this)) debugSession = null;
+    stdout.writeln('debug ${id.substring(0, 8)} closed: $reason');
+    for (final client in outputClients) {
+      try {
+        await client.close(WebSocketStatus.normalClosure, reason);
+      } on Object {
+        // already gone
+      }
+    }
+    outputClients.clear();
+    try {
+      process.kill(ProcessSignal.sigkill);
+    } on Object {
+      // already dead
+    }
+    await _quietDeleteDir(dir.path);
+  }
+}
+
+Future<void> _startDebug(HttpRequest request) async {
+  if (debugSession != null) {
+    return _json(request.response, 429, {
+      'error': 'a debug session is already open; close it first',
+    });
+  }
+  final body = await _readBody(request);
+  if (body == null) return _json(request.response, 413, {'error': 'too big'});
+  final Object? decoded;
+  try {
+    decoded = jsonDecode(body);
+  } on FormatException {
+    return _json(request.response, 400, {'error': 'not JSON'});
+  }
+  if (decoded is! Map) return _json(request.response, 400, {'error': 'not JSON'});
+  final project = _projectFrom(decoded);
+  if (project is String) {
+    return _json(request.response, 400, {'error': project});
+  }
+  final parsed = project as Project;
+
+  Directory? dir;
+  try {
+    dir = await Directory.systemTemp.createTemp('dartia-debug-');
+    final root = dir.path;
+    for (final entry in parsed.files.entries) {
+      final target = File('$root/${entry.key}');
+      await target.parent.create(recursive: true);
+      await target.writeAsString(entry.value);
+    }
+    await File('$root/pubspec.yaml').writeAsString(parsed.pubspec);
+
+    final environment = <String, String>{
+      'PATH': '/usr/lib/dart/bin:/usr/local/bin:/usr/bin:/bin',
+      'HOME': root,
+      'PUB_CACHE': pubCache,
+      'TMPDIR': '/tmp',
+    };
+    if (parsed.pubspec.trim().isNotEmpty) {
+      final known = packageConfigs[parsed.pubspec];
+      if (known != null) {
+        final tool = Directory('$root/.dart_tool');
+        await tool.create(recursive: true);
+        await File('${tool.path}/package_config.json').writeAsString(known);
+      } else {
+        await Process.run(
+          dartBin,
+          const ['pub', 'get', '--offline'],
+          workingDirectory: root,
+          environment: environment,
+          includeParentEnvironment: false,
+        ).timeout(const Duration(seconds: 60));
+      }
+    }
+
+    final runuser = _runuserPath();
+    final asUser = debugUser.isNotEmpty && runuser != null;
+    if (debugUser.isNotEmpty && runuser == null) {
+      await _quietDeleteDir(root);
+      return _json(request.response, 500, {
+        'error': 'the relay has no runuser, so it will not start a debugger as '
+            'another user',
+      });
+    }
+    if (asUser) {
+      // The folder belongs to the debugger's own user, and only that user may
+      // look inside it.
+      await Process.run('chown', ['-R', '$debugUser:$debugUser', root]);
+      await Process.run('chmod', ['700', root]);
+    }
+
+    const script = r'ulimit -f 4096; exec "$DART" '
+        r'--old_gen_heap_size="$HEAP_MB" '
+        r'--enable-vm-service=0 --pause-isolates-on-start "$TARGET"';
+    final runEnvironment = <String, String>{
+      ...environment,
+      'HEAP_MB': '$execHeapMb',
+      'DART': dartBin,
+      'TARGET': parsed.entry,
+    };
+    final process = asUser
+        ? await Process.start(
+            runuser,
+            ['-u', debugUser, '--', 'bash', '-c', script],
+            workingDirectory: root,
+            environment: runEnvironment,
+            includeParentEnvironment: false,
+          )
+        : await Process.start(
+            'bash',
+            ['-c', script],
+            workingDirectory: root,
+            environment: runEnvironment,
+            includeParentEnvironment: false,
+          );
+
+    // The service line names the loopback port and the token that guards it.
+    final service = Completer<RegExpMatch>();
+    final early = StringBuffer();
+    void scan(String text) {
+      early.write(text);
+      final match = RegExp(r'http://127\.0\.0\.1:(\d+)/([^/\s]+)/')
+          .firstMatch(early.toString());
+      if (match != null && !service.isCompleted) service.complete(match);
+    }
+
+    final id = _token();
+    final session = DebugSession(
+      id: id,
+      dir: dir,
+      process: process,
+      servicePort: 0,
+      serviceToken: '',
+      user: debugUser,
+    );
+    process.stdout.listen((data) {
+      final text = utf8.decode(data, allowMalformed: true);
+      scan(text);
+      session.note(text);
+    });
+    process.stderr.listen((data) {
+      final text = utf8.decode(data, allowMalformed: true);
+      scan(text);
+      session.note(text);
+    });
+    unawaited(process.exitCode.then((code) {
+      session.note('\n[the program exited with $code]\n');
+      unawaited(session.close('the program exited with $code'));
+    }));
+
+    final match = await service.future.timeout(
+      const Duration(seconds: 25),
+      onTimeout: () => throw StateError('the VM service did not start'),
+    );
+    session.servicePort = int.parse(match.group(1)!);
+    session.serviceToken = match.group(2)!;
+    debugSession = session;
+
+    return _json(request.response, 200, {
+      'sessionId': id,
+      'ws': '/debug/$id/ws',
+      'output': '/debug/$id/out',
+      'stdin': '/debug/$id/stdin',
+      'seconds': debugSeconds,
+      'idleSeconds': debugIdleSeconds,
+    });
+  } on Object catch (failure) {
+    if (dir != null) await _quietDeleteDir(dir.path);
+    return _json(request.response, 500, {'error': 'could not start: $failure'});
+  }
+}
+
+Future<void> _debugRoute(HttpRequest request, String rest) async {
+  final slash = rest.indexOf('/');
+  final id = slash == -1 ? rest : rest.substring(0, slash);
+  final action = slash == -1 ? '' : rest.substring(slash + 1);
+  final session = debugSession;
+  if (session == null || session.id != id) {
+    return _json(request.response, 404, {'error': 'no such debug session'});
+  }
+  session.touch();
+  switch (action) {
+    case 'ws':
+      return await _proxyToService(request, session);
+    case 'out':
+      return await _attachOutput(request, session);
+    case 'stdin':
+      final body = await _readBody(request);
+      if (body == null) return _json(request.response, 413, {'error': 'too big'});
+      session.process.stdin.add(utf8.encode(body));
+      await session.process.stdin.flush();
+      return _json(request.response, 200, {'wrote': body.length});
+    case '':
+      if (request.method == 'DELETE') {
+        await session.close('the app closed it');
+        return _json(request.response, 200, {'closed': true});
+      }
+      return _json(request.response, 200, {
+        'sessionId': session.id,
+        'seconds': debugSeconds,
+        'idleSeconds': debugIdleSeconds,
+        'user': session.user,
+      });
+    default:
+      return _json(request.response, 404, {'error': 'no such path'});
+  }
+}
+
+/// The app's JSON-RPC, carried straight through to the VM service. The token
+/// stays here: the app never sees the loopback port or the code that guards it.
+Future<void> _proxyToService(HttpRequest request, DebugSession session) async {
+  final client = await WebSocketTransformer.upgrade(request);
+  final WebSocket upstream;
+  try {
+    upstream = await WebSocket.connect(
+      'ws://127.0.0.1:${session.servicePort}/${session.serviceToken}/ws',
+    );
+  } on Object catch (failure) {
+    await client.close(WebSocketStatus.internalServerError, '$failure');
+    return;
+  }
+  client.listen(
+    (data) {
+      session.touch();
+      upstream.add(data);
+    },
+    onDone: () => unawaited(session.close('the app closed the connection')),
+    onError: (_) => unawaited(session.close('the app connection failed')),
+    cancelOnError: true,
+  );
+  upstream.listen(
+    (data) {
+      session.touch();
+      client.add(data);
+    },
+    onDone: () {
+      unawaited(client.close());
+      unawaited(session.close('the VM service closed'));
+    },
+    onError: (_) => unawaited(session.close('the VM service failed')),
+    cancelOnError: true,
+  );
+}
+
+/// What the program prints, as it prints it, on its own connection so the
+/// JSON-RPC stream stays clean.
+Future<void> _attachOutput(HttpRequest request, DebugSession session) async {
+  final client = await WebSocketTransformer.upgrade(request);
+  if (session.output.isNotEmpty) client.add(session.output.toString());
+  session.outputClients.add(client);
+  client.listen(
+    (_) => session.touch(),
+    onDone: () => session.outputClients.remove(client),
+    onError: (_) => session.outputClients.remove(client),
+    cancelOnError: true,
+  );
 }
