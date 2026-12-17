@@ -28,7 +28,7 @@ RUN cd /tmp/warm \
 # A debug session runs as its own user, not the one plain runs use, so a
 # debugger cannot read another project's folder and a plain run cannot read the
 # debugger's. The home is a scratch folder it owns.
-RUN useradd --create-home --shell /bin/false debugger \
+RUN /usr/sbin/useradd --create-home --shell /bin/false debugger \
     && chmod 700 /home/debugger
 
 WORKDIR /app
