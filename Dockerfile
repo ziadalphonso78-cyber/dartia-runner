@@ -13,7 +13,7 @@ RUN dart compile exe relay.dart -o /src/relay
 FROM debian:bookworm-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        ca-certificates bash coreutils util-linux libstdc++6 \
+        ca-certificates bash coreutils util-linux libstdc++6 passwd \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /usr/lib/dart /usr/lib/dart
 ENV PATH=/usr/lib/dart/bin:/usr/local/bin:/usr/bin:/bin
@@ -28,7 +28,7 @@ RUN cd /tmp/warm \
 # A debug session runs as its own user, not the one plain runs use, so a
 # debugger cannot read another project's folder and a plain run cannot read the
 # debugger's. The home is a scratch folder it owns.
-RUN useradd --create-home --shell /usr/sbin/nologin debugger \
+RUN useradd --create-home --shell /bin/false debugger \
     && chmod 700 /home/debugger
 
 WORKDIR /app
