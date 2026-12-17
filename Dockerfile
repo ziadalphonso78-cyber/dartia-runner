@@ -25,6 +25,12 @@ RUN cd /tmp/warm \
     && cd / \
     && rm -rf /tmp/warm \
     && chmod -R a+rX /opt/pub-cache
+# A debug session runs as its own user, not the one plain runs use, so a
+# debugger cannot read another project's folder and a plain run cannot read the
+# debugger's. The home is a scratch folder it owns.
+RUN useradd --create-home --shell /usr/sbin/nologin debugger \
+    && chmod 700 /home/debugger
+
 WORKDIR /app
 COPY --from=build /src/relay /app/relay
 # Render sets PORT; the relay reads it and falls back to 8080.
@@ -34,5 +40,8 @@ ENV PORT=8080
 ENV EXEC_LOCAL=true
 ENV DART_BIN=/usr/lib/dart/bin/dart
 ENV PUB_CACHE=/opt/pub-cache
+ENV DEBUG_USER=debugger
+ENV DEBUG_SECONDS=180
+ENV DEBUG_IDLE_SECONDS=60
 EXPOSE 8080
 CMD ["/app/relay"]
