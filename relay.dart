@@ -1143,6 +1143,7 @@ Future<void> _debugRoute(HttpRequest request, String rest) async {
     case 'stdin':
       final body = await _readBody(request);
       if (body == null) return _json(request.response, 413, {'error': 'too big'});
+      stderr.writeln('debug ${id.substring(0, 8)}: stdin ${body.length} bytes');
       session.process.stdin.add(utf8.encode(body));
       await session.process.stdin.flush();
       return _json(request.response, 200, {'wrote': body.length});
@@ -1175,6 +1176,10 @@ Future<void> _proxyToService(HttpRequest request, DebugSession session) async {
     await client.close(WebSocketStatus.internalServerError, '$failure');
     return;
   }
+  // `done` is watched as well as the stream: a client that connects and closes
+  // in the same breath can be gone before the listener is attached, and a
+  // session left behind holds the relay's one slot.
+  unawaited(client.done.then((_) => session.close('the app disconnected')));
   client.listen(
     (data) {
       session.touch();
@@ -1204,6 +1209,7 @@ Future<void> _attachOutput(HttpRequest request, DebugSession session) async {
   final client = await WebSocketTransformer.upgrade(request);
   if (session.output.isNotEmpty) client.add(session.output.toString());
   session.outputClients.add(client);
+  unawaited(client.done.then((_) => session.outputClients.remove(client)));
   client.listen(
     (_) => session.touch(),
     onDone: () => session.outputClients.remove(client),
